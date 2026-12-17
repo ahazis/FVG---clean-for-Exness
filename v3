@@ -1,0 +1,230 @@
+# indie:lang_version = 5
+from math import nan
+from indie import MainContext, color, indicator, param, plot
+from indie.drawings import AbsolutePosition, Rectangle
+
+# XAUUSD FVG: drawing overlay instead of price-line plots.
+# If the host still includes drawings in the price autoscale, enable
+# "Scale price chart only" on the price axis, if available.
+# Replay: set the date/time to the last CLOSED candle visible in replay.
+# Move the cutoff forward as replay advances; 0 is live mode.
+# Convert a valid WIB calendar date and candle opening time to Unix seconds.
+# Date=0 disables the cutoff (live mode).
+def cutoff_wib(date_value: int, clock_value: int) -> float:
+    if date_value == 0:
+        return 0.0
+    year = date_value // 10000
+    month = (date_value // 100) % 100
+    day = date_value % 100
+    hour = clock_value // 100
+    minute = clock_value % 100
+    days = 0
+    for y in range(1970, year):
+        days += 365
+        if y % 4 == 0 and (y % 100 != 0 or y % 400 == 0):
+            days += 1
+    month_days: list[int] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    for m in range(1, month):
+        days += month_days[m - 1]
+        if m == 2 and year % 4 == 0 and (year % 100 != 0 or year % 400 == 0):
+            days += 1
+    days += day - 1
+    return float(days) * 86400.0 + float(hour * 3600 + minute * 60 - 25200)
+
+@indicator('XAUUSD FVG - Fast Clean v3', overlay_main_pane=True)
+@param.int('lookback_bars', default=5000, min=0, max=100000, title='Rentang histori (0 = seluruh data)')
+@param.bool('skip_session_gaps', default=True, title='Abaikan gap jeda sesi intraday')
+@param.bool('invalidate_jump', default=True, title='Hentikan zona jika harga melompati gap')
+@param.float('min_gap', default=0.0, min=0.0, step=0.001, title='Ukuran minimum FVG')
+@param.bool('show_markers', default=False, title='Tampilkan label FVG')
+@param.float('fill_opacity', default=0.12, min=0.0, max=1.0, step=0.01, title='Opacity kotak')
+@param.int('replay_date', default=0, min=0, max=20991231, title='Tanggal WIB YYYYMMDD (0 = Live)')
+@param.int('replay_clock', default=950, min=0, max=2359, title='Jam buka candle terakhir WIB HHMM')
+@plot.marker(title='Bullish FVG Baru', text='FVG+', color=color.PURPLE,
+             style=plot.marker_style.LABEL, position=plot.marker_position.CENTER,
+             display_options=plot.MarkerDisplayOptions(pane=True, status_line=False, price_label=False))
+@plot.marker(title='Bearish FVG Baru', text='FVG-', color=color.RED,
+             style=plot.marker_style.LABEL, position=plot.marker_position.CENTER,
+             display_options=plot.MarkerDisplayOptions(pane=True, status_line=False, price_label=False))
+class Main(MainContext):
+    def __init__(self, lookback_bars, skip_session_gaps, invalidate_jump,
+                 min_gap, show_markers, fill_opacity, replay_date, replay_clock):
+        self.lookback_bars = lookback_bars
+        self.skip_session_gaps = skip_session_gaps
+        self.invalidate_jump = invalidate_jump
+        self.min_gap = min_gap
+        self.show_markers = show_markers
+        self.fill_opacity = fill_opacity
+        self.cutoff = cutoff_wib(replay_date, replay_clock)
+
+        # The numeric coordinates (start, top, bottom, direction) are authoritative. Rectangle objects are
+        # only drawing handles; their mutable fields are never read as data.
+        empty_data: list[float] = []
+        empty_handles: list[Rectangle] = []
+        self.zone_data = self.new_var(empty_data)
+        self.zone_handles = self.new_var(empty_handles)
+        self.last_processed = self.new_var(-1.0)
+
+    def draw_zone(self, box: Rectangle, start: float, top: float,
+                  bottom: float, end: float) -> None:
+        # Always reconstruct BOTH anchors from native chart timestamps/prices.
+        box.point_a = AbsolutePosition(start, top)
+        box.point_b = AbsolutePosition(end, bottom)
+        self.chart.draw(box)
+
+    def extend_active(self, end: float) -> None:
+        data = self.zone_data.get()
+        handles = self.zone_handles.get()
+        for i in range(len(handles)):
+            base = i * 4
+            self.draw_zone(handles[i], data[base], data[base + 1],
+                           data[base + 2], end)
+
+    def process_active(self, end: float, low: float, high: float,
+                       draw_active: bool) -> None:
+        data = self.zone_data.get()
+        handles = self.zone_handles.get()
+
+        # Do not copy the entire list on each ordinary candle.
+        # Rebuild it only when an active zone actually ends.
+        ended: list[bool] = []
+        any_ended = False
+        for i in range(len(handles)):
+            base = i * 4
+            start = data[base]
+            top = data[base + 1]
+            bottom = data[base + 2]
+            direction = data[base + 3]
+            touched = low <= top and high >= bottom
+            jumped = False
+            if self.invalidate_jump:
+                if direction > 0.0:
+                    jumped = high < bottom
+                else:
+                    jumped = low > top
+            done = touched or jumped
+            ended.append(done)
+            if done:
+                any_ended = True
+            if done or draw_active:
+                self.draw_zone(handles[i], start, top, bottom, end)
+
+        if any_ended:
+            remaining_data: list[float] = []
+            remaining_handles: list[Rectangle] = []
+            for i in range(len(handles)):
+                if not ended[i]:
+                    base = i * 4
+                    remaining_data.append(data[base])
+                    remaining_data.append(data[base + 1])
+                    remaining_data.append(data[base + 2])
+                    remaining_data.append(data[base + 3])
+                    remaining_handles.append(handles[i])
+            self.zone_data.set(remaining_data)
+            self.zone_handles.set(remaining_handles)
+
+    def add_zone(self, start: float, confirmation: float, top: float,
+                 bottom: float, bullish: bool, draw_now: bool) -> None:
+        data = self.zone_data.get().copy()
+        handles = self.zone_handles.get().copy()
+
+        zone_color = color.RED
+        if bullish:
+            zone_color = color.PURPLE
+
+        box = Rectangle(
+            AbsolutePosition(start, top),
+            AbsolutePosition(confirmation, bottom),
+            line_color=zone_color, line_width=1,
+            bg_color=zone_color(self.fill_opacity),
+        )
+
+        data.append(start)
+        data.append(top)
+        data.append(bottom)
+        direction = -1.0
+        if bullish:
+            direction = 1.0
+        data.append(direction)
+        handles.append(box)
+        self.zone_data.set(data)
+        self.zone_handles.set(handles)
+
+        # A historical zone need not be drawn provisionally: it is drawn
+        # once at first touch, or at the last available candle if still active.
+        if draw_now:
+            self.draw_zone(box, start, top, bottom, confirmation)
+
+    def calc(self):
+        bull_marker = nan
+        bear_marker = nan
+
+        if self.bar_index < 2:
+            return plot.Marker(bull_marker), plot.Marker(bear_marker)
+
+        t = self.time[0]
+        duration = float(self.time_frame.to_seconds())
+
+        # Fast mode bounds the calculation by time, not by number of zones.
+        # This is a nominal candle-duration window (weekends count in it).
+        # With 0, use every available historical candle.
+        anchor = self.last_bar_time
+        if self.cutoff != 0.0 and self.cutoff < anchor:
+            anchor = self.cutoff
+        if self.lookback_bars > 0 and duration > 0.0:
+            if t < anchor - float(self.lookback_bars - 1) * duration:
+                return plot.Marker(bull_marker), plot.Marker(bear_marker)
+
+        # Optional explicit replay boundary. No future OHLC is read.
+        if self.cutoff != 0.0 and t > self.cutoff:
+            if self.time[1] < self.cutoff:
+                self.extend_active(self.time[1])
+            return plot.Marker(bull_marker), plot.Marker(bear_marker)
+
+        # Never confirm a gap or mitigation on an unfinished candle.
+        if not self.is_closed_bar:
+            # No redraw on each tick; active boxes end at the last CLOSED bar.
+            return plot.Marker(bull_marker), plot.Marker(bear_marker)
+
+        # All OHLC and times here are from the current chart timeframe.
+        # No fixed M1 duration, secondary timeframe or future candle.
+        lo = self.low[0]
+        hi = self.high[0]
+        first_hi = self.high[2]
+        first_lo = self.low[2]
+        start = self.time[2]
+        middle = self.time[1]
+
+        if not (start < middle and middle < t):
+            return plot.Marker(bull_marker), plot.Marker(bear_marker)
+
+        bull_valid = lo > first_hi and round(lo - first_hi, 8) >= self.min_gap
+        bear_valid = hi < first_lo and round(first_lo - hi, 8) >= self.min_gap
+
+        # Do not treat a weekend, trading break or missing intraday candles
+        # as a three-candle FVG. Older zones are still checked for mitigation.
+        if self.skip_session_gaps and duration > 0.0 and duration < 86400.0:
+            if middle - start > 1.5 * duration or t - middle > 1.5 * duration:
+                bull_valid = False
+                bear_valid = False
+
+        if self.show_markers:
+            if bull_valid:
+                bull_marker = lo
+            if bear_valid:
+                bear_marker = hi
+
+        if self.last_processed.get() == t:
+            return plot.Marker(bull_marker), plot.Marker(bear_marker)
+
+        draw_now = self.is_last_bar or self.is_last_history_bar or (self.cutoff != 0.0 and t == self.cutoff)
+
+        # Process older gaps FIRST; candle 3 cannot mitigate its own gap.
+        self.process_active(t, lo, hi, draw_now)
+        if bull_valid:
+            self.add_zone(start, t, lo, first_hi, True, draw_now)
+        if bear_valid:
+            self.add_zone(start, t, first_lo, hi, False, draw_now)
+
+        self.last_processed.set(t)
+        return plot.Marker(bull_marker), plot.Marker(bear_marker)
