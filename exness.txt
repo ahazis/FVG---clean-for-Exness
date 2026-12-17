@@ -1,0 +1,134 @@
+# indie:lang_version = 5
+from math import nan
+from indie import MainContext, color, indicator, param, plot
+from indie.drawings import AbsolutePosition, Rectangle
+
+# XAUUSD FVG: drawing overlay instead of price-line plots.
+# If the host still includes drawings in the price autoscale, enable
+# "Scale price chart only" on the price axis, if available.
+# Replay: set the date/time to the last CLOSED candle visible in replay.
+# Move the cutoff forward as replay advances; 0 is live mode.
+# Convert a valid WIB calendar date and candle opening time to Unix seconds.
+# Date=0 disables the cutoff (live mode).
+def cutoff_wib(date_value: int, clock_value: int) -> float:
+    if date_value == 0:
+        return 0.0
+    year = date_value // 10000
+    month = (date_value // 100) % 100
+    day = date_value % 100
+    hour = clock_value // 100
+    minute = clock_value % 100
+    days = 0
+    for y in range(1970, year):
+        days += 365
+        if y % 4 == 0 and (y % 100 != 0 or y % 400 == 0):
+            days += 1
+    month_days: list[int] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    for m in range(1, month):
+        days += month_days[m - 1]
+        if m == 2 and year % 4 == 0 and (year % 100 != 0 or year % 400 == 0):
+            days += 1
+    days += day - 1
+    return float(days) * 86400.0 + float(hour * 3600 + minute * 60 - 25200)
+
+@indicator('XAUUSD FVG - Clean Scale', overlay_main_pane=True)
+@param.float('min_gap', default=0.0, min=0.0, step=0.001, title='Ukuran minimum FVG')
+@param.int('replay_date', default=0, min=0, max=20991231, title='Tanggal WIB YYYYMMDD (0 = Live)')
+@param.int('replay_clock', default=950, min=0, max=2359, title='Jam candle terakhir WIB HHMM')
+@plot.marker(title='Bullish FVG Baru', text='FVG+', color=color.PURPLE,
+             style=plot.marker_style.LABEL, position=plot.marker_position.CENTER,
+             display_options=plot.MarkerDisplayOptions(pane=True, status_line=False, price_label=False))
+@plot.marker(title='Bearish FVG Baru', text='FVG-', color=color.RED,
+             style=plot.marker_style.LABEL, position=plot.marker_position.CENTER,
+             display_options=plot.MarkerDisplayOptions(pane=True, status_line=False, price_label=False))
+class Main(MainContext):
+    def __init__(self, min_gap, replay_date, replay_clock):
+        self.min_gap = min_gap
+        self.cutoff = cutoff_wib(replay_date, replay_clock)
+        empty_bull: list[Rectangle] = []
+        empty_bear: list[Rectangle] = []
+        self.bull_boxes = self.new_var(empty_bull)
+        self.bear_boxes = self.new_var(empty_bear)
+
+    def update_boxes(self, active: list[Rectangle],
+                     bar_time: float, bar_low: float, bar_high: float) -> list[Rectangle]:
+        remaining: list[Rectangle] = []
+        for box in active:
+            top = box.point_a.price
+            bottom = box.point_b.price
+            touched = bar_low <= top and bar_high >= bottom
+            if touched or self.is_last_bar:
+                box.point_b = AbsolutePosition(bar_time, bottom)
+                self.chart.draw(box)
+            if not touched:
+                remaining.append(box)
+        return remaining
+
+    def extend_boxes(self, active: list[Rectangle], end_time: float) -> None:
+        for box in active:
+            box.point_b = AbsolutePosition(end_time, box.point_b.price)
+            self.chart.draw(box)
+
+    def calc(self):
+        bull_marker = nan
+        bear_marker = nan
+        if self.bar_index < 2:
+            return plot.Marker(bull_marker), plot.Marker(bear_marker)
+
+        bull = self.bull_boxes.get()
+        bear = self.bear_boxes.get()
+        bar_time = self.time[0]
+
+        # Never process price data from a candle beyond the chosen replay time.
+        # At the first excluded candle, cap active rectangles at the prior bar.
+        if self.cutoff != 0.0 and bar_time > self.cutoff:
+            if self.time[1] < self.cutoff:
+                self.extend_boxes(bull, self.time[1])
+                self.extend_boxes(bear, self.time[1])
+            return plot.Marker(bull_marker), plot.Marker(bear_marker)
+
+        if not self.is_closed_bar:
+            if self.is_last_bar:
+                self.extend_boxes(bull, bar_time)
+                self.extend_boxes(bear, bar_time)
+            return plot.Marker(bull_marker), plot.Marker(bear_marker)
+
+        bar_low = self.low[0]
+        bar_high = self.high[0]
+        bull = self.update_boxes(bull, bar_time, bar_low, bar_high)
+        bear = self.update_boxes(bear, bar_time, bar_low, bar_high)
+
+        first_high = self.high[2]
+        first_low = self.low[2]
+        first_time = self.time[2]
+
+        if bar_low > first_high and round(bar_low - first_high, 8) >= self.min_gap:
+            bull_box = Rectangle(
+                AbsolutePosition(first_time, bar_low),
+                AbsolutePosition(bar_time, first_high),
+                line_color=color.PURPLE, bg_color=color.PURPLE(0.22),
+                extend_right=False,
+            )
+            bull.append(bull_box)
+            self.chart.draw(bull_box)
+            # Marker is within the confirming candle's own price range.
+            bull_marker = bar_low
+
+        if bar_high < first_low and round(first_low - bar_high, 8) >= self.min_gap:
+            bear_box = Rectangle(
+                AbsolutePosition(first_time, first_low),
+                AbsolutePosition(bar_time, bar_high),
+                line_color=color.RED, bg_color=color.RED(0.22),
+                extend_right=False,
+            )
+            bear.append(bear_box)
+            self.chart.draw(bear_box)
+            bear_marker = bar_high
+
+        if self.cutoff != 0.0 and bar_time == self.cutoff:
+            self.extend_boxes(bull, bar_time)
+            self.extend_boxes(bear, bar_time)
+
+        self.bull_boxes.set(bull)
+        self.bear_boxes.set(bear)
+        return plot.Marker(bull_marker), plot.Marker(bear_marker)
