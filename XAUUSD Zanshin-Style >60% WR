@@ -1,0 +1,325 @@
+# indie:lang_version = 5
+from math import nan
+from indie import MainContext, color, indicator, param, plot
+from indie.drawings import (
+    Table, TableCell, TableRow, RelativePosition,
+    vertical_anchor as va, horizontal_anchor as ha,
+)
+
+@indicator('XAUUSD Zanshin-Style >60% WR', overlay_main_pane=True)
+
+@param.int('ema_fast', default=20, min=5, max=100, step=1, title='EMA Fast (Pullback)')
+@param.int('ema_slow', default=200, min=50, max=500, step=10, title='EMA Slow (Trend Filter)')
+@param.float('wick_ratio', default=0.62, min=0.2, max=0.9, step=0.02, title='Min Rejection Wick Ratio')
+@param.float('atr_mult_sl', default=1.0, min=0.0, max=2.5, step=0.1, title='SL Buffer (x ATR14)')
+@param.float('tp_rr', default=0.70, min=0.3, max=4.0, step=0.05, title='Take Profit R:R')
+@param.float('min_range_atr', default=0.45, min=0.0, max=1.5, step=0.05, title='Min Candle Range (x ATR14)')
+@param.float('max_ema_dist_atr', default=1.5, min=0.5, max=5.0, step=0.1, title='Max Distance from EMA (x ATR14)')
+@param.int('cooldown_bars', default=20, min=0, max=100, step=5, title='Cooldown Bars After Trade')
+@param.float('pos_x', default=0.95, min=0.0, max=1.0, step=0.01, title='Dashboard X')
+@param.float('pos_y', default=0.05, min=0.0, max=1.0, step=0.01, title='Dashboard Y')
+
+@plot.line(title='EMA Fast', color=color.ORANGE)
+@plot.line(title='EMA Slow', color=color.BLUE)
+@plot.marker(title='BUY', text='BUY', color=color.GREEN,
+             style=plot.marker_style.LABEL, position=plot.marker_position.BELOW,
+             display_options=plot.MarkerDisplayOptions(pane=True))
+@plot.marker(title='SELL', text='SELL', color=color.RED,
+             style=plot.marker_style.LABEL, position=plot.marker_position.ABOVE,
+             display_options=plot.MarkerDisplayOptions(pane=True))
+@plot.marker(title='EXIT', text='EXIT', color=color.GRAY,
+             style=plot.marker_style.LABEL, position=plot.marker_position.ABOVE,
+             display_options=plot.MarkerDisplayOptions(pane=True))
+@plot.marker(title='SL', text='SL', color=color.RED,
+             style=plot.marker_style.LABEL, position=plot.marker_position.BELOW,
+             display_options=plot.MarkerDisplayOptions(pane=True))
+@plot.line(title='Exit / TP Line', color=color.GREEN)
+@plot.line(title='SL Line', color=color.RED)
+
+
+class Main(MainContext):
+    def __init__(self, ema_fast, ema_slow, wick_ratio, atr_mult_sl, tp_rr,
+                 min_range_atr, max_ema_dist_atr, cooldown_bars, pos_x, pos_y):
+        self.ema_fast_p = ema_fast
+        self.ema_slow_p = ema_slow
+        self.wick_ratio = wick_ratio
+        self.atr_mult_sl = atr_mult_sl
+        self.tp_rr = tp_rr
+        self.min_range_atr = min_range_atr
+        self.max_ema_dist_atr = max_ema_dist_atr
+        self.cooldown_bars = cooldown_bars
+        self.pos_x = pos_x
+        self.pos_y = pos_y
+
+        self.ema_fast = self.new_var(0.0)
+        self.ema_slow = self.new_var(0.0)
+        self.prev_ema_fast = self.new_var(0.0)
+        self.prev_ema_slow = self.new_var(0.0)
+        self.ema_fast_ready = self.new_var(False)
+        self.ema_slow_ready = self.new_var(False)
+
+        self.position_dir = self.new_var(0)      # 1=BUY, -1=SELL, 0=FLAT
+        self.entry_price = self.new_var(0.0)
+        self.sl_price = self.new_var(0.0)
+        self.tp_price = self.new_var(0.0)
+        self.cooldown = self.new_var(0)
+
+        self.total_trades = self.new_var(0)
+        self.wins = self.new_var(0)
+        self.losses = self.new_var(0)
+        self.gross_profit = self.new_var(0.0)
+        self.gross_loss = self.new_var(0.0)
+        self.cur_win_streak = self.new_var(0)
+        self.max_win_streak = self.new_var(0)
+        self.cur_loss_streak = self.new_var(0)
+        self.max_loss_streak = self.new_var(0)
+
+        self.last_ui_key = self.new_var('')
+        self._table = Table(
+            position=RelativePosition(va.TOP, ha.RIGHT, self.pos_y, self.pos_x)
+        )
+
+    def close_position(self, price: float, is_win: bool) -> None:
+        pdir = self.position_dir.get()
+        entry = self.entry_price.get()
+        pnl = 0.0
+        if pdir == 1:
+            pnl = price - entry
+        else:
+            pnl = entry - price
+
+        if is_win:
+            self.wins.set(self.wins.get() + 1)
+            self.gross_profit.set(self.gross_profit.get() + pnl)
+            self.cur_win_streak.set(self.cur_win_streak.get() + 1)
+            self.cur_loss_streak.set(0)
+            if self.cur_win_streak.get() > self.max_win_streak.get():
+                self.max_win_streak.set(self.cur_win_streak.get())
+        else:
+            self.losses.set(self.losses.get() + 1)
+            loss_abs = -pnl
+            if loss_abs < 0.0:
+                loss_abs = 0.0
+            self.gross_loss.set(self.gross_loss.get() + loss_abs)
+            self.cur_loss_streak.set(self.cur_loss_streak.get() + 1)
+            self.cur_win_streak.set(0)
+            if self.cur_loss_streak.get() > self.max_loss_streak.get():
+                self.max_loss_streak.set(self.cur_loss_streak.get())
+
+        self.total_trades.set(self.total_trades.get() + 1)
+        self.position_dir.set(0)
+        self.cooldown.set(self.cooldown_bars)
+
+    def update_dashboard(self) -> None:
+        if not self.is_last_bar:
+            return
+
+        total = self.total_trades.get()
+        wins = self.wins.get()
+        losses = self.losses.get()
+        gp = self.gross_profit.get()
+        gl = self.gross_loss.get()
+
+        wr = 0.0
+        if total > 0:
+            wr = wins * 100.0 / total
+
+        pf = 0.0
+        if gl > 0.0:
+            pf = gp / gl
+        elif gp > 0.0:
+            pf = 999.0
+
+        pos_str = 'FLAT'
+        pdir = self.position_dir.get()
+        if pdir == 1:
+            pos_str = 'BUY @ ' + str(round(self.entry_price.get(), 2))
+        elif pdir == -1:
+            pos_str = 'SELL @ ' + str(round(self.entry_price.get(), 2))
+        elif self.cooldown.get() > 0:
+            pos_str = 'COOLDOWN ' + str(self.cooldown.get())
+
+        key = (
+            str(total) + '|' + str(wins) + '|' + str(losses)
+            + '|' + str(round(gp, 2)) + '|' + str(round(gl, 2)) + '|' + pos_str
+        )
+        if key == self.last_ui_key.get():
+            return
+        self.last_ui_key.set(key)
+
+        t = self._table
+        t.clear()
+        t.append(TableRow([
+            TableCell('ZANSHIN-STYLE', bg_color=color.GRAY(0.5)),
+            TableCell('VALUE', bg_color=color.GRAY(0.5)),
+        ]))
+        t.add_row(['Total Trades', str(total)])
+        t.add_row(['Win / Loss', str(wins) + ' / ' + str(losses)])
+        t.add_row(['Win Rate', str(round(wr, 2)) + '%'])
+        t.add_row(['Profit Factor', str(round(pf, 2))])
+        t.add_row(['Gross Profit', '$' + str(round(gp, 2))])
+        t.add_row(['Gross Loss', '$' + str(round(gl, 2))])
+        t.add_row(['Win Streak', str(self.max_win_streak.get())])
+        t.add_row(['Loss Streak', str(self.max_loss_streak.get())])
+        t.add_row(['Position', pos_str])
+        self.chart.draw(self._table)
+
+    def calc(self):
+        buy_m = plot.Marker(nan)
+        sell_m = plot.Marker(nan)
+        exit_m = plot.Marker(nan)
+        sl_m = plot.Marker(nan)
+
+        ef_line = self.ema_fast.get()
+        es_line = self.ema_slow.get()
+        tp_line = nan
+        sl_line = nan
+
+        if not self.is_closed_bar:
+            self.update_dashboard()
+            return ef_line, es_line, buy_m, sell_m, exit_m, sl_m, tp_line, sl_line
+
+        # Kurangi cooldown setiap bar
+        cd_now = self.cooldown.get()
+        if cd_now > 0:
+            self.cooldown.set(cd_now - 1)
+
+        c = self.close[0]
+
+        # --- Incremental EMA Update ---
+        if self.bar_index >= self.ema_slow_p:
+            k_slow = 2.0 / (self.ema_slow_p + 1.0)
+            if not self.ema_slow_ready.get():
+                self.ema_slow.set(c)
+                self.prev_ema_slow.set(c)
+                self.ema_slow_ready.set(True)
+            else:
+                old_es = self.ema_slow.get()
+                self.prev_ema_slow.set(old_es)
+                self.ema_slow.set(old_es + k_slow * (c - old_es))
+            es_line = self.ema_slow.get()
+
+        if self.bar_index >= self.ema_fast_p:
+            k_fast = 2.0 / (self.ema_fast_p + 1.0)
+            if not self.ema_fast_ready.get():
+                self.ema_fast.set(c)
+                self.prev_ema_fast.set(c)
+                self.ema_fast_ready.set(True)
+            else:
+                old_ef = self.ema_fast.get()
+                self.prev_ema_fast.set(old_ef)
+                self.ema_fast.set(old_ef + k_fast * (c - old_ef))
+            ef_line = self.ema_fast.get()
+
+        if not self.ema_fast_ready.get() or not self.ema_slow_ready.get():
+            self.update_dashboard()
+            return ef_line, es_line, buy_m, sell_m, exit_m, sl_m, tp_line, sl_line
+
+        # --- ATR(14) ---
+        atr_sum = 0.0
+        for i in range(14):
+            atr_sum += self.high[i] - self.low[i]
+        atr14 = atr_sum / 14.0
+
+        # --- 1. Manage Open Position (SL prior to TP) ---
+        pdir = self.position_dir.get()
+        if pdir != 0:
+            sl = self.sl_price.get()
+            tp = self.tp_price.get()
+            hi = self.high[0]
+            lo = self.low[0]
+            if pdir == 1:
+                if lo <= sl:
+                    self.close_position(sl, False)
+                    sl_m = plot.Marker(lo)
+                    sl_line = sl
+                    tp_line = tp
+                elif hi >= tp:
+                    self.close_position(tp, True)
+                    exit_m = plot.Marker(hi)
+                    tp_line = tp
+                    sl_line = sl
+                else:
+                    sl_line = sl
+                    tp_line = tp
+            elif pdir == -1:
+                if hi >= sl:
+                    self.close_position(sl, False)
+                    sl_m = plot.Marker(hi)
+                    sl_line = sl
+                    tp_line = tp
+                elif lo <= tp:
+                    self.close_position(tp, True)
+                    exit_m = plot.Marker(lo)
+                    tp_line = tp
+                    sl_line = sl
+                else:
+                    sl_line = sl
+                    tp_line = tp
+
+        # --- 2. Entry Filters (Strict A+ Setup) ---
+        if self.position_dir.get() == 0 and self.cooldown.get() == 0:
+            hi0 = self.high[0]
+            lo0 = self.low[0]
+            op0 = self.open[0]
+            cl0 = self.close[0]
+            hi1 = self.high[1]
+            lo1 = self.low[1]
+            cl1 = self.close[1]
+            rng = hi0 - lo0
+
+            if rng > 0.0 and rng >= atr14 * self.min_range_atr:
+                bull_wick = (cl0 - lo0) / rng
+                bear_wick = (hi0 - cl0) / rng
+
+                es = self.ema_slow.get()
+                ef = self.ema_fast.get()
+                pes = self.prev_ema_slow.get()
+                pef = self.prev_ema_fast.get()
+
+                # BUY: Uptrend + EMA rising + sweep low + reclaim + strong close
+                if (cl0 > es and ef > es and ef > pef and es > pes
+                        and lo0 < lo1
+                        and lo0 <= ef + atr14 * 0.25
+                        and cl0 > op0
+                        and cl0 > ef
+                        and cl0 > cl1
+                        and cl0 > (hi0 + lo0) * 0.5
+                        and (cl0 - ef) <= atr14 * self.max_ema_dist_atr
+                        and bull_wick >= self.wick_ratio):
+                    sl = lo0 - atr14 * self.atr_mult_sl
+                    risk = cl0 - sl
+                    if risk > 0.0:
+                        tp = cl0 + risk * self.tp_rr
+                        self.position_dir.set(1)
+                        self.entry_price.set(cl0)
+                        self.sl_price.set(sl)
+                        self.tp_price.set(tp)
+                        buy_m = plot.Marker(lo0)
+                        sl_line = sl
+                        tp_line = tp
+
+                # SELL: Downtrend + EMA falling + sweep high + reclaim + strong close
+                elif (cl0 < es and ef < es and ef < pef and es < pes
+                        and hi0 > hi1
+                        and hi0 >= ef - atr14 * 0.25
+                        and cl0 < op0
+                        and cl0 < ef
+                        and cl0 < cl1
+                        and cl0 < (hi0 + lo0) * 0.5
+                        and (ef - cl0) <= atr14 * self.max_ema_dist_atr
+                        and bear_wick >= self.wick_ratio):
+                    sl = hi0 + atr14 * self.atr_mult_sl
+                    risk = sl - cl0
+                    if risk > 0.0:
+                        tp = cl0 - risk * self.tp_rr
+                        self.position_dir.set(-1)
+                        self.entry_price.set(cl0)
+                        self.sl_price.set(sl)
+                        self.tp_price.set(tp)
+                        sell_m = plot.Marker(hi0)
+                        sl_line = sl
+                        tp_line = tp
+
+        self.update_dashboard()
+        return ef_line, es_line, buy_m, sell_m, exit_m, sl_m, tp_line, sl_line
